@@ -1,0 +1,245 @@
+"""Offline tests for the Firecrawl MCP (Scout + Alexandria) lookalike adapter."""
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+from typing import Any
+
+from harness.adapters import REGISTRY, firecrawl_mcp
+from harness.firecrawl_mcp import McpCall
+from harness.http_client import capture_http_calls
+from harness.models import Seed
+
+TOOL_NAMES = (
+    "firecrawl_search",
+    "firecrawl_scrape",
+    "alexandria_library_search",
+    "alexandria_library_read",
+)
+
+SEED = Seed(
+    seed_slug="hubspot",
+    seed_name="HubSpot",
+    seed_domain="hubspot.com",
+    description="CRM and marketing automation platform for SMB and mid-market go-to-market teams",
+    category="b2b-saas",
+    anchor="CRM platform for go-to-market teams",
+    capabilities=["marketing automation", "sales pipeline management"],
+    query=(
+        "Find companies similar to HubSpot (hubspot.com): CRM platforms for go-to-market teams "
+        "that also offer marketing automation or sales pipeline management."
+    ),
+)
+
+SAMPLE_ANSWER = {
+    "companies": [
+        {
+            "name": "HubSpot",
+            "domain": "https://www.hubspot.com/products",
+            "description": "The seed itself, should be stripped.",
+        },
+        {
+            "name": "Salesforce",
+            "domain": "https://www.salesforce.com/",
+            "description": "Enterprise CRM platform covering sales, service, and marketing automation.",
+        },
+        {
+            "name": "Pipedrive",
+            "domain": "pipedrive.com",
+            "description": "Sales CRM and pipeline management software for SMB revenue teams.",
+        },
+        {
+            "name": "Salesforce Duplicate",
+            "domain": "salesforce.com",
+            "description": "Duplicate domain entry that should be deduplicated.",
+        },
+        {
+            "name": "ActiveCampaign",
+            "domain": "activecampaign.com",
+            "description": "Marketing automation and CRM platform for SMB go-to-market teams.",
+        },
+    ]
+}
+
+
+class FakeMcp:
+    url = "https://mcp.firecrawl.dev/v2/mcp"
+
+    def __init__(
+        self,
+        *,
+        responses: dict[str, tuple[str, int, str | None]] | None = None,
+        instructions: str = "Check Alexandria structured providers before scraping.",
+    ) -> None:
+        self.responses = responses or {}
+        self._instructions = instructions
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    def tool_specs(self, *, allow_fetch: bool = True) -> list[dict[str, Any]]:
+        return [
+            {"type": "function", "name": name, "parameters": {}}
+            for name in TOOL_NAMES
+            if allow_fetch or name != "firecrawl_scrape"
+        ]
+
+    def system_instructions(self) -> str:
+        return self._instructions
+
+    def is_free(self, name: str) -> bool:
+        return name == "alexandria_library_search"
+
+    def is_fetch(self, name: str) -> bool:
+        return name == "firecrawl_scrape"
+
+    def call(self, name: str, arguments: dict[str, Any]) -> McpCall:
+        self.calls.append((name, arguments))
+        text, status, err = self.responses.get(
+            name,
+            (json.dumps({"success": True, "data": {"creditsCost": 0, "companies": []}}), 200, None),
+        )
+        return McpCall(name, arguments, text, bool(err), status, 25, error=err)
+
+
+def fn_call(call_id: str, name: str, arguments: dict[str, Any]) -> SimpleNamespace:
+    return SimpleNamespace(type="function_call", call_id=call_id, name=name, arguments=json.dumps(arguments))
+
+
+def model_turn(
+    output: list[SimpleNamespace],
+    text: str = "",
+    *,
+    input_tokens: int = 1000,
+    cached_tokens: int = 200,
+    output_tokens: int = 500,
+    status: str = "completed",
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        output=output,
+        output_text=text,
+        status=status,
+        usage=SimpleNamespace(
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            input_tokens_details=SimpleNamespace(cached_tokens=cached_tokens),
+        ),
+    )
+
+
+class FakeOpenAI:
+    def __init__(self, turns: list[SimpleNamespace]) -> None:
+        self.turns = list(turns)
+        self.requests: list[dict[str, Any]] = []
+        self.responses = SimpleNamespace(create=self.create)
+
+    def create(self, **kwargs: Any) -> SimpleNamespace:
+        self.requests.append(kwargs)
+        return self.turns.pop(0)
+
+
+def test_tool_registered_and_config_loads() -> None:
+    assert "firecrawl-mcp" in REGISTRY
+    assert REGISTRY["firecrawl-mcp"] is firecrawl_mcp
+    assert firecrawl_mcp.VENDOR_SLUG == "firecrawl-mcp"
+    assert len(firecrawl_mcp.CONFIGS) == 1
+    cfg = firecrawl_mcp.CONFIGS[0]
+    assert cfg["name"] == "scout"
+    assert cfg["model"] == "gpt-6.3-astra"
+    assert set(cfg["tools"]) == set(TOOL_NAMES)
+
+
+def test_alexandria_plus_search_loop_dedupes_prices_and_records_audit() -> None:
+    mcp = FakeMcp(
+        responses={
+            "alexandria_library_search": (json.dumps({"matches": ["leadsforge/companies/lookalike-preview"]}), 200, None),
+            "alexandria_library_read": (
+                json.dumps({
+                    "success": True,
+                    "data": {
+                        "creditsCost": 10,
+                        "alexandria": [{"provider": "leadsforge", "data": {"companies": [{"domain": "salesforce.com"}]}}],
+                    },
+                }),
+                200,
+                None,
+            ),
+            "firecrawl_search": (json.dumps({"success": True, "creditsUsed": 2, "data": {"web": []}}), 200, None),
+        }
+    )
+    openai = FakeOpenAI([
+        model_turn([fn_call("c1", "alexandria_library_search", {"command": "ls /library/companies"})]),
+        model_turn([
+            fn_call("c2", "alexandria_library_read", {"calls": [{"provider": "leadsforge", "capability": "companies/lookalike-preview", "options": {"domains": ["hubspot.com"]}}]}),
+            fn_call("c3", "firecrawl_search", {"query": "HubSpot CRM lookalike competitors", "objective": "find CRM lookalikes"}),
+        ]),
+        model_turn([SimpleNamespace(type="message")], json.dumps(SAMPLE_ANSWER)),
+    ])
+
+    cfg = dict(firecrawl_mcp.CONFIGS[0])
+    with capture_http_calls() as captured:
+        res = firecrawl_mcp.run_with_clients(SEED, k=2, config=cfg, mcp=mcp, openai_client=openai)
+
+    assert res.error is None
+    assert res.sent_count == 5
+    assert res.duplicates_removed == 1
+    assert [(c.name, c.domain, c.rank) for c in res.candidates] == [
+        ("Salesforce", "salesforce.com", 1),
+        ("Pipedrive", "pipedrive.com", 2),
+    ]
+    assert len(captured) == 3
+    assert [c.url for c in captured] == [
+        "https://mcp.firecrawl.dev/v2/mcp#alexandria_library_search",
+        "https://mcp.firecrawl.dev/v2/mcp#alexandria_library_read",
+        "https://mcp.firecrawl.dev/v2/mcp#firecrawl_search",
+    ]
+    assert res.config["tool_calls_used"] == {"paid": 2, "fetch": 0, "free": 1}
+    assert res.config["firecrawl_credits"] == 12.0
+    assert res.config["firecrawl_cost_usd"] == round(12.0 * 0.00083, 6)
+    # 3 turns * (800 uncached @ $8/M + 200 cached @ $0.40/M + 500 output @ $40/M) = 3 * 0.02648 = 0.07944
+    assert res.config["model_cost_usd"] == 0.07944
+    assert res.cost_usd == round(res.config["firecrawl_cost_usd"] + res.config["model_cost_usd"], 6)
+    # Verify MCP server instructions were included in the conversation.
+    first_input = openai.requests[0]["input"]
+    assert first_input[1]["content"] == "Check Alexandria structured providers before scraping."
+    assert first_input[2]["content"].startswith("Return 2 companies similar to HubSpot")
+
+
+def test_budget_exhaustion_drops_tools_and_forces_final_answer() -> None:
+    mcp = FakeMcp()
+    openai = FakeOpenAI([
+        model_turn([fn_call("c1", "firecrawl_search", {"query": "HubSpot competitors"})]),
+        model_turn([
+            fn_call("c2", "alexandria_library_search", {"command": "ls"}),
+            fn_call("c3", "firecrawl_search", {"query": "extra search over budget"}),
+        ]),
+        model_turn([], json.dumps(SAMPLE_ANSWER)),
+    ])
+    cfg = {**firecrawl_mcp.CONFIGS[0], "max_tool_calls": 1, "max_fetches": 0}
+    res = firecrawl_mcp.run_with_clients(SEED, k=3, config=cfg, mcp=mcp, openai_client=openai)
+
+    assert res.error is None
+    assert len(mcp.calls) == 2
+    assert "firecrawl_scrape" not in [t["name"] for t in openai.requests[0]["tools"]]
+    assert openai.requests[2]["tools"] == []
+    refused = json.loads(openai.requests[2]["input"][-1]["output"])
+    assert "budget exhausted" in refused["error"]
+
+
+def test_tool_error_not_charged_and_account_error_fails_cell() -> None:
+    # Transient tool error: shown to model, not charged, loop recovers.
+    mcp_transient = FakeMcp(responses={"firecrawl_search": ("", 500, "temporary upstream timeout")})
+    openai_ok = FakeOpenAI([
+        model_turn([fn_call("c1", "firecrawl_search", {"query": "HubSpot"})]),
+        model_turn([], json.dumps(SAMPLE_ANSWER)),
+    ])
+    res_ok = firecrawl_mcp.run_with_clients(SEED, k=2, config=dict(firecrawl_mcp.CONFIGS[0]), mcp=mcp_transient, openai_client=openai_ok)
+    assert res_ok.error is None
+    assert res_ok.config["tool_calls_used"] == {"paid": 0, "fetch": 0, "free": 0}
+    assert res_ok.config["firecrawl_credits"] == 0.0
+
+    # Account auth error (401/402/403): stops immediately as a failed cell.
+    mcp_auth = FakeMcp(responses={"firecrawl_search": ("", 401, "invalid api key")})
+    openai_fail = FakeOpenAI([model_turn([fn_call("c1", "firecrawl_search", {"query": "HubSpot"})])])
+    res_fail = firecrawl_mcp.run_with_clients(SEED, k=2, config=dict(firecrawl_mcp.CONFIGS[0]), mcp=mcp_auth, openai_client=openai_fail)
+    assert res_fail.error is not None
+    assert "HTTP 401" in res_fail.error
+    assert res_fail.candidates == []

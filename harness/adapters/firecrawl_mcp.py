@@ -1,0 +1,373 @@
+"""Firecrawl MCP (Scout + Alexandria) adapter: a thin, open agent loop over Firecrawl's
+hosted MCP server (`https://mcp.firecrawl.dev/v2/mcp`).
+
+Instead of calling a black-box agent endpoint or a single raw API, the scout model gets
+Firecrawl's four hosted MCP tools:
+  - `firecrawl_search`           — web search with query-relevant highlights
+  - `firecrawl_scrape`           — page fetch for verification or descriptions
+  - `alexandria_library_search`  — free catalogue browsing of Alexandria data providers
+  - `alexandria_library_read`    — typed provider reads (e.g. Leadsforge / Findymail lookalikes)
+
+The input is the seed's authored query with the count stated up front (`parallel_task.build_input`),
+matching Exa Agent, Seltz Agent, and Parallel Task. The structured output schema asks for up to K
+companies with name, domain and description (`parallel_task.COMPANY_FIELDS`), most similar first.
+
+Latency is our own clock over the whole scout loop (model turns + MCP tool calls). Every MCP tool
+call is recorded through `http_client.record_vendor_call` so it lands in the cell's `.raw.json`
+audit trail. Cost sums exact Firecrawl credits (at the Standard plan rate of $0.00083/credit) plus
+the scout model's list-price token cost, with both components recorded on the cell config.
+"""
+from __future__ import annotations
+
+import json
+import time
+from typing import Any
+
+from openai import OpenAI
+
+from .. import firecrawl_mcp as mcp_client
+from ..http_client import record_vendor_call, require_env
+from ..models import Candidate, RunResult, Seed, take_top
+from ..spec_runner import _without_duplicates, _without_seed
+from ..tool_specs import load_tool
+from .model_only import normalize_domain
+from .parallel_task import COMPANY_FIELDS, build_input
+
+BASE_URL = mcp_client.DEFAULT_URL
+DEFAULT_MODEL = "gpt-6.3-astra"
+DEFAULT_REASONING_EFFORT = "medium"
+DEFAULT_MAX_TOOL_CALLS = 12
+DEFAULT_MAX_FETCHES = 4
+DEFAULT_MAX_OUTPUT_TOKENS = 32_000
+MCP_RESULT_CHARS = 32_000
+OPENAI_TIMEOUT_SEC = 300
+OUR_ACCOUNT_STATUSES = {401, 402, 403}
+
+# Firecrawl Standard plan rate ($83/mo for 100,000 credits, annual), matching
+# OB-Company-Enrichment-Firmographics and OpenFinSearch.
+FIRECRAWL_USD_PER_CREDIT = 0.00083
+# Fallback credit estimates only when an MCP tool reply omits `creditsCost` / `creditsUsed`.
+FALLBACK_TOOL_CREDITS = {
+    "firecrawl_search": 2.0,
+    "firecrawl_scrape": 1.0,
+    "alexandria_library_search": 0.0,
+    "alexandria_library_read": 0.0,
+}
+
+# OpenAI Standard list prices per million tokens: (input, cached_input, output).
+# Checked against OpenBenchmarks' PR #30 and OB-Company-Search-Multi-Turn list rates.
+MODEL_LIST_PRICES: dict[str, tuple[float, float, float]] = {
+    "gpt-6.3-astra": (8.0, 0.40, 40.0),
+    "gpt-6.1-sol": (2.0, 0.10, 10.0),
+    "gpt-5.6-sol": (5.0, 0.50, 30.0),
+}
+
+SCOUT_SYSTEM_PROMPT = """You are a company lookalike research scout. Given a seed company, find up to {k} real companies that are its closest lookalikes, ranked most similar first.
+
+Tools & budgets:
+- You have up to {max_tool_calls} data calls (`firecrawl_search`, `alexandria_library_read`), up to {max_fetches} page scrapes (`firecrawl_scrape`), and up to {max_tool_calls} free catalogue lookups (`alexandria_library_search`).
+- Start by checking Alexandria structured data providers for company lookalikes (for example via `alexandria_library_search` and `alexandria_library_read`), then use `firecrawl_search` and `firecrawl_scrape` to expand the list to {k} companies, verify ambiguous companies, and ensure every candidate has a factual description.
+
+Lookalike rules:
+- Every returned company must match the seed company's fundamental category and target customer (same kind of product/service for the same kind of buyer) and share at least one core capability.
+- Exclude the seed company itself, its parent company, and its subsidiaries.
+- Exclude agencies, consultancies, integrators, resellers, and customers of the seed's category.
+- Return real companies that exist today. Never invent a company or a domain.
+- Give each company's canonical primary website domain (for example `stripe.com`), never a LinkedIn, Crunchbase, G2, or directory URL.
+- Write a factual 1 to 3 sentence description of what each company sells and to whom.
+- Rank the closest matches first and aim to fill up to {k} distinct valid companies."""
+
+
+def output_schema(k: int) -> dict[str, Any]:
+    """Strict JSON schema for OpenAI Responses structured outputs, matching `parallel_task.COMPANY_FIELDS`."""
+    return {
+        "type": "object",
+        "properties": {
+            "companies": {
+                "type": "array",
+                "description": (
+                    f"Up to {k} real companies most similar to the seed company, ranked most similar first. "
+                    "Exclude the seed company itself, its parent and its subsidiaries."
+                ),
+                "items": {
+                    "type": "object",
+                    "properties": COMPANY_FIELDS,
+                    "required": list(COMPANY_FIELDS),
+                    "additionalProperties": False,
+                },
+            }
+        },
+        "required": ["companies"],
+        "additionalProperties": False,
+    }
+
+
+def _extract_credits(text: str, tool_name: str) -> float:
+    """Read exact Firecrawl credits reported in a tool reply, falling back to list defaults."""
+    try:
+        parsed = json.loads(text)
+    except (TypeError, json.JSONDecodeError):
+        return FALLBACK_TOOL_CREDITS.get(tool_name, 0.0)
+    if isinstance(parsed, dict):
+        for container in (parsed, parsed.get("data") if isinstance(parsed.get("data"), dict) else None):
+            if not isinstance(container, dict):
+                continue
+            for key in ("creditsCost", "creditsUsed", "credits_used"):
+                val = container.get(key)
+                if isinstance(val, (int, float)) and val >= 0:
+                    return float(val)
+    return FALLBACK_TOOL_CREDITS.get(tool_name, 0.0)
+
+
+def _model_cost_usd(model: str, usage: dict[str, int]) -> float | None:
+    rates = MODEL_LIST_PRICES.get(model)
+    if rates is None:
+        return None
+    in_rate, cached_rate, out_rate = rates
+    cached = min(usage["cached_input_tokens"], usage["input_tokens"])
+    uncached = max(usage["input_tokens"] - cached, 0)
+    total = (
+        uncached * in_rate
+        + cached * cached_rate
+        + usage["output_tokens"] * out_rate
+    ) / 1_000_000.0
+    return round(total, 6)
+
+
+def _record_usage(usage: dict[str, int], resp_usage: Any) -> None:
+    if resp_usage is None:
+        return
+    usage["input_tokens"] += int(getattr(resp_usage, "input_tokens", 0) or 0)
+    usage["output_tokens"] += int(getattr(resp_usage, "output_tokens", 0) or 0)
+    details = getattr(resp_usage, "input_tokens_details", None)
+    if details is not None:
+        usage["cached_input_tokens"] += int(getattr(details, "cached_tokens", 0) or 0)
+
+
+def _safe_json_preview(text: str) -> Any:
+    try:
+        return json.loads(text)
+    except (TypeError, json.JSONDecodeError):
+        return text[:4096]
+
+
+def _make_clients(config: dict[str, Any]) -> tuple[mcp_client.FirecrawlMcp, OpenAI]:
+    env = require_env("FIRECRAWL_API_KEY", "OPENAI_API_KEY")
+    tools = config.get("tools") or list(mcp_client.DEFAULT_TOOLS)
+    mcp = mcp_client.FirecrawlMcp.from_env(tools=tools)
+    mcp.connect()
+    client = OpenAI(api_key=env["OPENAI_API_KEY"], timeout=OPENAI_TIMEOUT_SEC, max_retries=2)
+    return mcp, client
+
+
+def run_with_clients(
+    seed: Seed,
+    k: int,
+    config: dict[str, Any],
+    mcp: Any,
+    openai_client: Any,
+) -> RunResult:
+    """Run one Scout + Alexandria lookalike loop with injected clients (used directly by unit tests)."""
+    model = str(config.get("model") or DEFAULT_MODEL)
+    effort = str(config.get("reasoning_effort") or DEFAULT_REASONING_EFFORT)
+    max_tool_calls = int(config.get("max_tool_calls", DEFAULT_MAX_TOOL_CALLS))
+    max_fetches = int(config.get("max_fetches", DEFAULT_MAX_FETCHES))
+    max_output_tokens = int(config.get("max_output_tokens", DEFAULT_MAX_OUTPUT_TOKENS))
+    max_turns = max_tool_calls + max_fetches + 8
+
+    system_prompt = SCOUT_SYSTEM_PROMPT.format(
+        k=k,
+        max_tool_calls=max_tool_calls,
+        max_fetches=max_fetches,
+    )
+    conversation: list[Any] = [{"role": "system", "content": system_prompt}]
+    mcp_instructions = mcp.system_instructions()
+    if mcp_instructions:
+        conversation.append({"role": "system", "content": mcp_instructions})
+    conversation.append({"role": "user", "content": build_input(seed, k)})
+
+    tools = mcp.tool_specs(allow_fetch=max_fetches > 0)
+    used = {"paid": 0, "fetch": 0, "free": 0}
+    call_log: list[dict[str, Any]] = []
+    usage = {"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0}
+    firecrawl_credits = 0.0
+    turns = 0
+    started = time.monotonic()
+
+    def _out_config(extra: dict[str, Any] | None = None) -> dict[str, Any]:
+        fc_usd = round(firecrawl_credits * FIRECRAWL_USD_PER_CREDIT, 6)
+        mdl_usd = _model_cost_usd(model, usage)
+        return {
+            **config,
+            "latency_basis": "harness",
+            "turns": turns,
+            "usage": dict(usage),
+            "tool_calls_used": dict(used),
+            "tool_calls_total": len(call_log),
+            "firecrawl_credits": round(firecrawl_credits, 4),
+            "firecrawl_cost_usd": fc_usd,
+            "model_cost_usd": mdl_usd,
+            **(extra or {}),
+        }
+
+    def _dispatch(name: str, arguments: dict[str, Any]) -> tuple[str, bool]:
+        nonlocal firecrawl_credits
+        kind = "fetch" if mcp.is_fetch(name) else "free" if mcp.is_free(name) else "paid"
+        limit = max_fetches if kind == "fetch" else max_tool_calls
+        if used[kind] >= limit:
+            call_log.append({"tool": name, "status": "refused", "elapsed_ms": 0, "credits": 0.0})
+            what = {"paid": "data call", "fetch": "scrape", "free": "catalogue"}[kind]
+            return json.dumps({
+                "tool": name,
+                "error": f"{what} budget exhausted ({limit} of {limit} used); return your final answer now",
+            }), True
+
+        call = mcp.call(name, arguments)
+        record_vendor_call(
+            method="MCP",
+            url=f"{getattr(mcp, 'url', BASE_URL)}#{name}",
+            request_body=arguments,
+            response_status=call.http_status,
+            response_body={"error": call.error} if call.error else _safe_json_preview(call.text),
+            elapsed_ms=call.elapsed_ms,
+        )
+        if call.error and call.http_status in OUR_ACCOUNT_STATUSES:
+            raise RuntimeError(f"Firecrawl MCP account error (HTTP {call.http_status}): {call.error}")
+        if call.error:
+            call_log.append({"tool": name, "status": "error", "elapsed_ms": call.elapsed_ms, "credits": 0.0})
+            return json.dumps({"tool": name, "error": call.error}), False
+
+        used[kind] += 1
+        credits = _extract_credits(call.text, name)
+        firecrawl_credits += credits
+        call_log.append({"tool": name, "status": "ok", "elapsed_ms": call.elapsed_ms, "credits": credits})
+        budget = (
+            f"{used['paid']} of {max_tool_calls} data calls, "
+            f"{used['fetch']} of {max_fetches} scrapes, and "
+            f"{used['free']} of {max_tool_calls} free catalogue lookups used"
+        )
+        return json.dumps({
+            "tool": name,
+            "budget": budget,
+            "result": call.text[:MCP_RESULT_CHARS],
+        }), False
+
+    parsed_answer: dict[str, Any] | None = None
+    while turns < max_turns:
+        turns += 1
+        final_turn = turns == max_turns
+        turn_tools = [] if final_turn else tools
+        request_kwargs: dict[str, Any] = {
+            "model": model,
+            "input": conversation,
+            "tools": turn_tools,
+            "max_output_tokens": max_output_tokens,
+            "store": False,
+            "text": {
+                "format": {
+                    "type": "json_schema",
+                    "name": "lookalike_companies",
+                    "strict": True,
+                    "schema": output_schema(k),
+                }
+            },
+        }
+        if effort and effort != "none":
+            request_kwargs["reasoning"] = {"effort": effort}
+            request_kwargs["include"] = ["reasoning.encrypted_content"]
+
+        try:
+            response = openai_client.responses.create(**request_kwargs)
+        except Exception as exc:  # noqa: BLE001
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            return RunResult(
+                seed.seed_slug, VENDOR_SLUG, config["name"], _out_config(), [], elapsed_ms,
+                error=f"scout model error: {type(exc).__name__}: {str(exc)[:200]}", requested_k=k,
+            )
+
+        _record_usage(usage, getattr(response, "usage", None))
+        fn_calls = [item for item in (getattr(response, "output", None) or []) if getattr(item, "type", None) == "function_call"]
+        if not fn_calls:
+            if getattr(response, "status", "completed") != "completed":
+                elapsed_ms = int((time.monotonic() - started) * 1000)
+                return RunResult(
+                    seed.seed_slug, VENDOR_SLUG, config["name"], _out_config(), [], elapsed_ms,
+                    error=f"scout model did not complete: {getattr(response, 'status', None)}", requested_k=k,
+                )
+            try:
+                parsed_answer = json.loads(getattr(response, "output_text", "") or "")
+            except json.JSONDecodeError as exc:
+                elapsed_ms = int((time.monotonic() - started) * 1000)
+                return RunResult(
+                    seed.seed_slug, VENDOR_SLUG, config["name"], _out_config(), [], elapsed_ms,
+                    error=f"scout invalid JSON output: {exc}", requested_k=k,
+                )
+            break
+
+        conversation.extend(response.output)
+        any_refused = False
+        for item in fn_calls:
+            try:
+                args = json.loads(item.arguments or "{}")
+            except json.JSONDecodeError:
+                args = {}
+            try:
+                output, refused = _dispatch(item.name, args)
+            except RuntimeError as exc:
+                elapsed_ms = int((time.monotonic() - started) * 1000)
+                return RunResult(
+                    seed.seed_slug, VENDOR_SLUG, config["name"], _out_config(), [], elapsed_ms,
+                    error=str(exc)[:200], requested_k=k,
+                )
+            any_refused = any_refused or refused
+            conversation.append({"type": "function_call_output", "call_id": item.call_id, "output": output})
+        if any_refused:
+            tools = []
+
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+    out_cfg = _out_config()
+    if not isinstance(parsed_answer, dict) or not isinstance(parsed_answer.get("companies"), list):
+        return RunResult(
+            seed.seed_slug, VENDOR_SLUG, config["name"], out_cfg, [], elapsed_ms,
+            error="scout finished without a companies list", requested_k=k,
+        )
+
+    listed = [
+        Candidate(
+            name=str(row.get("name") or "").strip(),
+            domain=normalize_domain(row.get("domain")),
+            description=(str(row.get("description") or "").strip() or None),
+        )
+        for row in parsed_answer["companies"]
+        if isinstance(row, dict) and (row.get("name") or row.get("domain"))
+    ]
+    sent = len(listed)
+    kept, duplicates = _without_duplicates(_without_seed(listed, seed))
+
+    fc_usd = out_cfg["firecrawl_cost_usd"]
+    mdl_usd = out_cfg["model_cost_usd"]
+    total_cost_usd = round(fc_usd + mdl_usd, 6) if mdl_usd is not None else None
+
+    return RunResult(
+        seed_slug=seed.seed_slug,
+        provider_slug=VENDOR_SLUG,
+        config_name=config["name"],
+        config=out_cfg,
+        candidates=take_top(kept, k),
+        latency_ms=elapsed_ms,
+        cost_usd=total_cost_usd,
+        requested_k=k,
+        duplicates_removed=duplicates,
+        sent_count=sent,
+    )
+
+
+TOOL = load_tool("firecrawl-mcp")
+VENDOR_SLUG = TOOL.tool
+VENDOR_NAME = TOOL.name
+CONFIGS: list[dict[str, Any]] = TOOL.configs
+
+
+def run(seed: Seed, k: int, config: dict[str, Any]) -> RunResult:
+    mcp, openai_client = _make_clients(config)
+    return run_with_clients(seed, k, config, mcp, openai_client)
