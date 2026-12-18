@@ -8,6 +8,10 @@ Firecrawl's four hosted MCP tools:
   - `alexandria_library_search`  — free catalogue browsing of Alexandria data providers
   - `alexandria_library_read`    — typed provider reads (e.g. Leadsforge / Findymail lookalikes)
 
+Supports OpenAI models via the Responses API (`OPENAI_API_KEY`) and Anthropic Claude models
+via the Messages API (`ANTHROPIC_API_KEY`, selected automatically when `model` starts with
+`claude-`).
+
 The input is the seed's authored query with the count stated up front (`parallel_task.build_input`),
 matching Exa Agent, Seltz Agent, and Parallel Task. The structured output schema asks for up to K
 companies with name, domain and description (`parallel_task.COMPANY_FIELDS`), most similar first.
@@ -22,8 +26,6 @@ from __future__ import annotations
 import json
 import time
 from typing import Any
-
-from openai import OpenAI
 
 from .. import firecrawl_mcp as mcp_client
 from ..http_client import record_vendor_call, require_env
@@ -40,8 +42,16 @@ DEFAULT_MAX_TOOL_CALLS = 12
 DEFAULT_MAX_FETCHES = 4
 DEFAULT_MAX_OUTPUT_TOKENS = 32_000
 MCP_RESULT_CHARS = 32_000
-OPENAI_TIMEOUT_SEC = 300
+MODEL_TIMEOUT_SEC = 300
 OUR_ACCOUNT_STATUSES = {401, 402, 403}
+OUR_ACCOUNT_ERROR_PHRASES = (
+    "api key is invalid",
+    "invalid api key",
+    "revoked",
+    "insufficient credits",
+    "payment required",
+    "unauthorized",
+)
 
 # Firecrawl Standard plan rate ($83/mo for 100,000 credits, annual), matching
 # OB-Company-Enrichment-Firmographics and OpenFinSearch.
@@ -54,12 +64,16 @@ FALLBACK_TOOL_CREDITS = {
     "alexandria_library_read": 0.0,
 }
 
-# OpenAI Standard list prices per million tokens: (input, cached_input, output).
-# Checked against OpenBenchmarks' PR #30 and OB-Company-Search-Multi-Turn list rates.
-MODEL_LIST_PRICES: dict[str, tuple[float, float, float]] = {
-    "gpt-6.3-astra": (8.0, 0.40, 40.0),
-    "gpt-6.1-sol": (2.0, 0.10, 10.0),
-    "gpt-5.6-sol": (5.0, 0.50, 30.0),
+# Standard list prices per million tokens: (input, cached_input, cache_write, output).
+# Checked against OpenBenchmarks PR #30, OB-Company-Search-Multi-Turn, and Anthropic list rates.
+MODEL_LIST_PRICES: dict[str, tuple[float, float, float, float]] = {
+    "gpt-6.3-astra": (8.0, 0.40, 8.0, 40.0),
+    "gpt-6.1-sol": (2.0, 0.10, 2.0, 10.0),
+    "gpt-5.6-sol": (5.0, 0.50, 5.0, 30.0),
+    "claude-sonnet-5-5": (3.0, 0.30, 3.75, 15.0),
+    "claude-sonnet-5": (3.0, 0.30, 3.75, 15.0),
+    "claude-haiku-5-5": (1.0, 0.10, 1.25, 5.0),
+    "claude-opus-5-5": (15.0, 1.50, 18.75, 75.0),
 }
 
 SCOUT_SYSTEM_PROMPT = """You are a company lookalike research scout. Given a seed company, find up to {k} real companies that are its closest lookalikes, ranked most similar first.
@@ -75,11 +89,11 @@ Lookalike rules:
 - Return real companies that exist today. Never invent a company or a domain.
 - Give each company's canonical primary website domain (for example `stripe.com`), never a LinkedIn, Crunchbase, G2, or directory URL.
 - Write a factual 1 to 3 sentence description of what each company sells and to whom.
-- Rank the closest matches first and aim to fill up to {k} distinct valid companies."""
+- Rank the closest matches first and aim to fill all {k} distinct valid companies."""
 
 
 def output_schema(k: int) -> dict[str, Any]:
-    """Strict JSON schema for OpenAI Responses structured outputs, matching `parallel_task.COMPANY_FIELDS`."""
+    """Strict JSON schema for structured outputs, matching `parallel_task.COMPANY_FIELDS`."""
     return {
         "type": "object",
         "properties": {
@@ -100,6 +114,10 @@ def output_schema(k: int) -> dict[str, Any]:
         "required": ["companies"],
         "additionalProperties": False,
     }
+
+
+def _is_anthropic(model: str) -> bool:
+    return model.startswith("claude-")
 
 
 def _extract_credits(text: str, tool_name: str) -> float:
@@ -123,18 +141,20 @@ def _model_cost_usd(model: str, usage: dict[str, int]) -> float | None:
     rates = MODEL_LIST_PRICES.get(model)
     if rates is None:
         return None
-    in_rate, cached_rate, out_rate = rates
+    in_rate, cached_rate, cache_write_rate, out_rate = rates
     cached = min(usage["cached_input_tokens"], usage["input_tokens"])
-    uncached = max(usage["input_tokens"] - cached, 0)
+    cache_write = min(usage["cache_write_tokens"], max(usage["input_tokens"] - cached, 0))
+    uncached = max(usage["input_tokens"] - cached - cache_write, 0)
     total = (
         uncached * in_rate
         + cached * cached_rate
+        + cache_write * cache_write_rate
         + usage["output_tokens"] * out_rate
     ) / 1_000_000.0
     return round(total, 6)
 
 
-def _record_usage(usage: dict[str, int], resp_usage: Any) -> None:
+def _record_openai_usage(usage: dict[str, int], resp_usage: Any) -> None:
     if resp_usage is None:
         return
     usage["input_tokens"] += int(getattr(resp_usage, "input_tokens", 0) or 0)
@@ -144,6 +164,18 @@ def _record_usage(usage: dict[str, int], resp_usage: Any) -> None:
         usage["cached_input_tokens"] += int(getattr(details, "cached_tokens", 0) or 0)
 
 
+def _record_anthropic_usage(usage: dict[str, int], resp_usage: Any) -> None:
+    if resp_usage is None:
+        return
+    uncached = int(getattr(resp_usage, "input_tokens", 0) or 0)
+    read = int(getattr(resp_usage, "cache_read_input_tokens", 0) or 0)
+    write = int(getattr(resp_usage, "cache_creation_input_tokens", 0) or 0)
+    usage["input_tokens"] += uncached + read + write
+    usage["cached_input_tokens"] += read
+    usage["cache_write_tokens"] += write
+    usage["output_tokens"] += int(getattr(resp_usage, "output_tokens", 0) or 0)
+
+
 def _safe_json_preview(text: str) -> Any:
     try:
         return json.loads(text)
@@ -151,12 +183,37 @@ def _safe_json_preview(text: str) -> Any:
         return text[:4096]
 
 
-def _make_clients(config: dict[str, Any]) -> tuple[mcp_client.FirecrawlMcp, OpenAI]:
-    env = require_env("FIRECRAWL_API_KEY", "OPENAI_API_KEY")
+def _anthropic_tools(openai_specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Convert OpenAI Responses function specs from FirecrawlMcp.tool_specs() to Anthropic tool format."""
+    out: list[dict[str, Any]] = []
+    for spec in openai_specs:
+        out.append({
+            "name": spec["name"],
+            "description": spec.get("description") or "",
+            "input_schema": spec.get("parameters") or {"type": "object", "properties": {}},
+        })
+    if out:
+        out[-1]["cache_control"] = {"type": "ephemeral"}
+    return out
+
+
+def _make_clients(config: dict[str, Any]) -> tuple[mcp_client.FirecrawlMcp, Any]:
+    model = str(config.get("model") or DEFAULT_MODEL)
     tools = config.get("tools") or list(mcp_client.DEFAULT_TOOLS)
+    if _is_anthropic(model):
+        env = require_env("FIRECRAWL_API_KEY", "ANTHROPIC_API_KEY")
+        import anthropic
+
+        mcp = mcp_client.FirecrawlMcp.from_env(tools=tools)
+        mcp.connect()
+        client = anthropic.Anthropic(api_key=env["ANTHROPIC_API_KEY"], timeout=MODEL_TIMEOUT_SEC, max_retries=2)
+        return mcp, client
+    env = require_env("FIRECRAWL_API_KEY", "OPENAI_API_KEY")
+    from openai import OpenAI
+
     mcp = mcp_client.FirecrawlMcp.from_env(tools=tools)
     mcp.connect()
-    client = OpenAI(api_key=env["OPENAI_API_KEY"], timeout=OPENAI_TIMEOUT_SEC, max_retries=2)
+    client = OpenAI(api_key=env["OPENAI_API_KEY"], timeout=MODEL_TIMEOUT_SEC, max_retries=2)
     return mcp, client
 
 
@@ -165,31 +222,33 @@ def run_with_clients(
     k: int,
     config: dict[str, Any],
     mcp: Any,
-    openai_client: Any,
+    model_client: Any = None,
+    *,
+    openai_client: Any = None,
 ) -> RunResult:
     """Run one Scout + Alexandria lookalike loop with injected clients (used directly by unit tests)."""
+    if model_client is None:
+        model_client = openai_client
     model = str(config.get("model") or DEFAULT_MODEL)
     effort = str(config.get("reasoning_effort") or DEFAULT_REASONING_EFFORT)
     max_tool_calls = int(config.get("max_tool_calls", DEFAULT_MAX_TOOL_CALLS))
     max_fetches = int(config.get("max_fetches", DEFAULT_MAX_FETCHES))
     max_output_tokens = int(config.get("max_output_tokens", DEFAULT_MAX_OUTPUT_TOKENS))
     max_turns = max_tool_calls + max_fetches + 8
+    use_anthropic = _is_anthropic(model)
 
     system_prompt = SCOUT_SYSTEM_PROMPT.format(
         k=k,
         max_tool_calls=max_tool_calls,
         max_fetches=max_fetches,
     )
-    conversation: list[Any] = [{"role": "system", "content": system_prompt}]
     mcp_instructions = mcp.system_instructions()
-    if mcp_instructions:
-        conversation.append({"role": "system", "content": mcp_instructions})
-    conversation.append({"role": "user", "content": build_input(seed, k)})
+    user_input = build_input(seed, k)
 
     tools = mcp.tool_specs(allow_fetch=max_fetches > 0)
     used = {"paid": 0, "fetch": 0, "free": 0}
     call_log: list[dict[str, Any]] = []
-    usage = {"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0}
+    usage = {"input_tokens": 0, "cached_input_tokens": 0, "cache_write_tokens": 0, "output_tokens": 0}
     firecrawl_credits = 0.0
     turns = 0
     started = time.monotonic()
@@ -204,6 +263,7 @@ def run_with_clients(
             "usage": dict(usage),
             "tool_calls_used": dict(used),
             "tool_calls_total": len(call_log),
+            "tool_calls_log": list(call_log),
             "firecrawl_credits": round(firecrawl_credits, 4),
             "firecrawl_cost_usd": fc_usd,
             "model_cost_usd": mdl_usd,
@@ -231,7 +291,10 @@ def run_with_clients(
             response_body={"error": call.error} if call.error else _safe_json_preview(call.text),
             elapsed_ms=call.elapsed_ms,
         )
-        if call.error and call.http_status in OUR_ACCOUNT_STATUSES:
+        if call.error and (
+            call.http_status in OUR_ACCOUNT_STATUSES
+            or any(phrase in call.error.lower() for phrase in OUR_ACCOUNT_ERROR_PHRASES)
+        ):
             raise RuntimeError(f"Firecrawl MCP account error (HTTP {call.http_status}): {call.error}")
         if call.error:
             call_log.append({"tool": name, "status": "error", "elapsed_ms": call.elapsed_ms, "credits": 0.0})
@@ -253,76 +316,182 @@ def run_with_clients(
         }), False
 
     parsed_answer: dict[str, Any] | None = None
-    while turns < max_turns:
-        turns += 1
-        final_turn = turns == max_turns
-        turn_tools = [] if final_turn else tools
-        request_kwargs: dict[str, Any] = {
-            "model": model,
-            "input": conversation,
-            "tools": turn_tools,
-            "max_output_tokens": max_output_tokens,
-            "store": False,
-            "text": {
-                "format": {
-                    "type": "json_schema",
-                    "name": "lookalike_companies",
-                    "strict": True,
-                    "schema": output_schema(k),
+    if use_anthropic:
+        system_blocks: list[dict[str, Any]] = [{"type": "text", "text": system_prompt}]
+        if mcp_instructions:
+            system_blocks.append({"type": "text", "text": mcp_instructions})
+        system_blocks[-1]["cache_control"] = {"type": "ephemeral"}
+        messages: list[dict[str, Any]] = [{"role": "user", "content": user_input}]
+        structured_pending = False
+
+        while turns < max_turns:
+            turns += 1
+            final_turn = turns == max_turns or structured_pending or not tools
+            turn_tools = [] if final_turn else _anthropic_tools(tools)
+            req: dict[str, Any] = {
+                "model": model,
+                "max_tokens": max_output_tokens,
+                "system": system_blocks,
+                "messages": messages,
+            }
+            if turn_tools:
+                req["tools"] = turn_tools
+                if effort and effort != "none":
+                    req["output_config"] = {"effort": effort}
+            else:
+                req["output_config"] = {
+                    "format": {"type": "json_schema", "schema": output_schema(k)},
+                    **({"effort": effort} if effort and effort != "none" else {}),
                 }
-            },
-        }
-        if effort and effort != "none":
-            request_kwargs["reasoning"] = {"effort": effort}
-            request_kwargs["include"] = ["reasoning.encrypted_content"]
 
-        try:
-            response = openai_client.responses.create(**request_kwargs)
-        except Exception as exc:  # noqa: BLE001
-            elapsed_ms = int((time.monotonic() - started) * 1000)
-            return RunResult(
-                seed.seed_slug, VENDOR_SLUG, config["name"], _out_config(), [], elapsed_ms,
-                error=f"scout model error: {type(exc).__name__}: {str(exc)[:200]}", requested_k=k,
-            )
-
-        _record_usage(usage, getattr(response, "usage", None))
-        fn_calls = [item for item in (getattr(response, "output", None) or []) if getattr(item, "type", None) == "function_call"]
-        if not fn_calls:
-            if getattr(response, "status", "completed") != "completed":
+            try:
+                response = model_client.messages.create(**req)
+            except Exception as exc:  # noqa: BLE001
                 elapsed_ms = int((time.monotonic() - started) * 1000)
                 return RunResult(
                     seed.seed_slug, VENDOR_SLUG, config["name"], _out_config(), [], elapsed_ms,
-                    error=f"scout model did not complete: {getattr(response, 'status', None)}", requested_k=k,
+                    error=f"scout model error: {type(exc).__name__}: {str(exc)[:200]}", requested_k=k,
                 )
-            try:
-                parsed_answer = json.loads(getattr(response, "output_text", "") or "")
-            except json.JSONDecodeError as exc:
-                elapsed_ms = int((time.monotonic() - started) * 1000)
-                return RunResult(
-                    seed.seed_slug, VENDOR_SLUG, config["name"], _out_config(), [], elapsed_ms,
-                    error=f"scout invalid JSON output: {exc}", requested_k=k,
-                )
-            break
 
-        conversation.extend(response.output)
-        any_refused = False
-        for item in fn_calls:
+            _record_anthropic_usage(usage, getattr(response, "usage", None))
+            blocks = list(getattr(response, "content", None) or [])
+            tool_uses = [b for b in blocks if getattr(b, "type", None) == "tool_use"]
+            if not tool_uses:
+                text_out = "".join(getattr(b, "text", "") for b in blocks if getattr(b, "type", None) == "text").strip()
+                if not final_turn:
+                    # Research phase ended cleanly; trigger one structured final JSON turn.
+                    try:
+                        maybe = json.loads(text_out)
+                        if isinstance(maybe, dict) and isinstance(maybe.get("companies"), list):
+                            parsed_answer = maybe
+                            break
+                    except json.JSONDecodeError:
+                        pass
+                    messages.append({"role": "assistant", "content": blocks})
+                    messages.append({
+                        "role": "user",
+                        "content": (
+                            f"Now output the final JSON object with up to {k} distinct, verified lookalike companies "
+                            f"ranked most similar first. Fill all {k} slots if enough real matching companies exist, "
+                            "excluding the seed, its parent/subsidiaries, agencies, and customers."
+                        ),
+                    })
+                    tools = []
+                    structured_pending = True
+                    continue
+
+                stop_reason = getattr(response, "stop_reason", None)
+                if stop_reason not in ("end_turn", "max_tokens", None):
+                    elapsed_ms = int((time.monotonic() - started) * 1000)
+                    return RunResult(
+                        seed.seed_slug, VENDOR_SLUG, config["name"], _out_config(), [], elapsed_ms,
+                        error=f"scout model did not complete: {stop_reason}", requested_k=k,
+                    )
+                try:
+                    parsed_answer = json.loads(text_out)
+                except json.JSONDecodeError as exc:
+                    elapsed_ms = int((time.monotonic() - started) * 1000)
+                    return RunResult(
+                        seed.seed_slug, VENDOR_SLUG, config["name"], _out_config(), [], elapsed_ms,
+                        error=f"scout invalid JSON output ({stop_reason}): {exc}", requested_k=k,
+                    )
+                break
+
+            messages.append({"role": "assistant", "content": blocks})
+            tool_results: list[dict[str, Any]] = []
+            any_refused = False
+            for b in tool_uses:
+                args = b.input if isinstance(getattr(b, "input", None), dict) else {}
+                try:
+                    output, refused = _dispatch(b.name, args)
+                except RuntimeError as exc:
+                    elapsed_ms = int((time.monotonic() - started) * 1000)
+                    return RunResult(
+                        seed.seed_slug, VENDOR_SLUG, config["name"], _out_config(), [], elapsed_ms,
+                        error=str(exc)[:200], requested_k=k,
+                    )
+                any_refused = any_refused or refused
+                tool_results.append({"type": "tool_result", "tool_use_id": b.id, "content": output})
+            messages.append({"role": "user", "content": tool_results})
+            if any_refused:
+                tools = []
+                structured_pending = True
+    else:
+        conversation: list[Any] = [{"role": "system", "content": system_prompt}]
+        if mcp_instructions:
+            conversation.append({"role": "system", "content": mcp_instructions})
+        conversation.append({"role": "user", "content": user_input})
+
+        while turns < max_turns:
+            turns += 1
+            final_turn = turns == max_turns
+            turn_tools = [] if final_turn else tools
+            request_kwargs: dict[str, Any] = {
+                "model": model,
+                "input": conversation,
+                "tools": turn_tools,
+                "max_output_tokens": max_output_tokens,
+                "store": False,
+                "text": {
+                    "format": {
+                        "type": "json_schema",
+                        "name": "lookalike_companies",
+                        "strict": True,
+                        "schema": output_schema(k),
+                    }
+                },
+            }
+            if effort and effort != "none":
+                request_kwargs["reasoning"] = {"effort": effort}
+                request_kwargs["include"] = ["reasoning.encrypted_content"]
+
             try:
-                args = json.loads(item.arguments or "{}")
-            except json.JSONDecodeError:
-                args = {}
-            try:
-                output, refused = _dispatch(item.name, args)
-            except RuntimeError as exc:
+                response = model_client.responses.create(**request_kwargs)
+            except Exception as exc:  # noqa: BLE001
                 elapsed_ms = int((time.monotonic() - started) * 1000)
                 return RunResult(
                     seed.seed_slug, VENDOR_SLUG, config["name"], _out_config(), [], elapsed_ms,
-                    error=str(exc)[:200], requested_k=k,
+                    error=f"scout model error: {type(exc).__name__}: {str(exc)[:200]}", requested_k=k,
                 )
-            any_refused = any_refused or refused
-            conversation.append({"type": "function_call_output", "call_id": item.call_id, "output": output})
-        if any_refused:
-            tools = []
+
+            _record_openai_usage(usage, getattr(response, "usage", None))
+            fn_calls = [item for item in (getattr(response, "output", None) or []) if getattr(item, "type", None) == "function_call"]
+            if not fn_calls:
+                if getattr(response, "status", "completed") != "completed":
+                    elapsed_ms = int((time.monotonic() - started) * 1000)
+                    return RunResult(
+                        seed.seed_slug, VENDOR_SLUG, config["name"], _out_config(), [], elapsed_ms,
+                        error=f"scout model did not complete: {getattr(response, 'status', None)}", requested_k=k,
+                    )
+                try:
+                    parsed_answer = json.loads(getattr(response, "output_text", "") or "")
+                except json.JSONDecodeError as exc:
+                    elapsed_ms = int((time.monotonic() - started) * 1000)
+                    return RunResult(
+                        seed.seed_slug, VENDOR_SLUG, config["name"], _out_config(), [], elapsed_ms,
+                        error=f"scout invalid JSON output: {exc}", requested_k=k,
+                    )
+                break
+
+            conversation.extend(response.output)
+            any_refused = False
+            for item in fn_calls:
+                try:
+                    args = json.loads(item.arguments or "{}")
+                except json.JSONDecodeError:
+                    args = {}
+                try:
+                    output, refused = _dispatch(item.name, args)
+                except RuntimeError as exc:
+                    elapsed_ms = int((time.monotonic() - started) * 1000)
+                    return RunResult(
+                        seed.seed_slug, VENDOR_SLUG, config["name"], _out_config(), [], elapsed_ms,
+                        error=str(exc)[:200], requested_k=k,
+                    )
+                any_refused = any_refused or refused
+                conversation.append({"type": "function_call_output", "call_id": item.call_id, "output": output})
+            if any_refused:
+                tools = []
 
     elapsed_ms = int((time.monotonic() - started) * 1000)
     out_cfg = _out_config()
@@ -369,5 +538,5 @@ CONFIGS: list[dict[str, Any]] = TOOL.configs
 
 
 def run(seed: Seed, k: int, config: dict[str, Any]) -> RunResult:
-    mcp, openai_client = _make_clients(config)
-    return run_with_clients(seed, k, config, mcp, openai_client)
+    mcp, model_client = _make_clients(config)
+    return run_with_clients(seed, k, config, mcp, model_client)
