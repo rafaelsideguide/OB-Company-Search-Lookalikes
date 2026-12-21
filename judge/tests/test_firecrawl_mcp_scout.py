@@ -334,3 +334,44 @@ def test_mcp_sse_parser_handles_unicode_line_separators() -> None:
         status, messages = client._post({"jsonrpc": "2.0", "id": 1, "method": "ping"})
     assert status == 200
     assert messages == [{"jsonrpc": "2.0", "id": 1, "result": {"text": "hello\u2028world\u2029ok"}}]
+    assert "test-key" not in repr(client)
+
+
+def test_empty_tools_control_skips_mcp_completely() -> None:
+    class ExplodingMcp:
+        def tool_specs(self, **kwargs: Any) -> Any:
+            raise AssertionError("MCP should not be touched when tools=[]")
+
+        def system_instructions(self) -> str:
+            raise AssertionError("MCP should not be touched when tools=[]")
+
+    openai = FakeOpenAI([model_turn([SimpleNamespace(type="message")], json.dumps(SAMPLE_ANSWER))])
+    cfg = {**firecrawl_mcp_scout.CONFIGS[0], "tools": []}
+    res = firecrawl_mcp_scout.run_with_clients(SEED, k=2, config=cfg, mcp=ExplodingMcp(), openai_client=openai)
+    assert res.error is None
+    assert openai.requests[0]["tools"] == []
+    assert len(openai.requests[0]["input"]) == 2
+    assert res.config["mcp_instructions_chars"] == 0
+    assert res.config["mcp_instructions_sha256"] is None
+    assert res.config["cost_complete"] is True
+
+
+def test_missing_variable_tool_credits_marks_cost_incomplete_and_caps_audit_preview() -> None:
+    huge_payload = json.dumps({"success": True, "data": {"companies": ["x" * 6000]}})
+    mcp = FakeMcp(responses={"alexandria_library_read": (huge_payload, 200, None)})
+    openai = FakeOpenAI([
+        model_turn([fn_call("c1", "alexandria_library_read", {"calls": []})]),
+        model_turn([SimpleNamespace(type="message")], json.dumps(SAMPLE_ANSWER)),
+    ])
+    cfg = dict(firecrawl_mcp_scout.CONFIGS[0])
+    with capture_http_calls() as captured:
+        res = firecrawl_mcp_scout.run_with_clients(SEED, k=2, config=cfg, mcp=mcp, openai_client=openai, connect_ms=42)
+    assert res.error is None
+    assert res.config["firecrawl_credits_missing_calls"] == 1
+    assert res.config["cost_complete"] is False
+    assert res.cost_usd is None
+    assert res.config["connect_ms"] == 42
+    assert res.latency_ms >= 42
+    assert res.config["mcp_instructions_sha256"] is not None
+    assert captured[0].response_body["truncated"] is True
+    assert len(captured[0].response_body["preview"]) == firecrawl_mcp_scout.AUDIT_PREVIEW_CHARS

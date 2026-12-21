@@ -41,7 +41,7 @@ class McpCall:
 
 @dataclass
 class FirecrawlMcp:
-    api_key: str
+    api_key: str = field(repr=False)
     url: str = DEFAULT_URL
     tools: tuple[str, ...] = DEFAULT_TOOLS
     timeout: float = 120.0
@@ -58,7 +58,8 @@ class FirecrawlMcp:
         if not key:
             raise RuntimeError("FIRECRAWL_API_KEY is not set")
         url = os.environ.get("FIRECRAWL_MCP_URL") or DEFAULT_URL
-        return cls(api_key=key, url=url, tools=tuple(tools or DEFAULT_TOOLS), **kwargs)
+        selected = DEFAULT_TOOLS if tools is None else tuple(tools)
+        return cls(api_key=key, url=url, tools=selected, **kwargs)
 
     # ---- transport -------------------------------------------------------------------------------------------
     def _post(self, body: dict[str, Any]) -> tuple[int, list[dict[str, Any]]]:
