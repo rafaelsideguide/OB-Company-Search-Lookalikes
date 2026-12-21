@@ -36,7 +36,7 @@ from .model_only import normalize_domain
 from .parallel_task import COMPANY_FIELDS, build_input
 
 BASE_URL = mcp_client.DEFAULT_URL
-DEFAULT_MODEL = "gpt-6.3-astra"
+DEFAULT_MODEL = "gpt-6.1-sol"
 DEFAULT_REASONING_EFFORT = "medium"
 DEFAULT_MAX_TOOL_CALLS = 12
 DEFAULT_MAX_FETCHES = 4
@@ -531,7 +531,7 @@ def run_with_clients(
     )
 
 
-TOOL = load_tool("firecrawl-mcp")
+TOOL = load_tool("firecrawl-mcp-scout")
 VENDOR_SLUG = TOOL.tool
 VENDOR_NAME = TOOL.name
 CONFIGS: list[dict[str, Any]] = TOOL.configs

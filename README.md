@@ -21,7 +21,7 @@ For each seed company, every tool returns an ordered list of candidate lookalike
 
 23 tools configured in [`tools/`](tools/README.md): 19 APIs and four model-only baselines. The version 2 board ranks nine setups: `companyenrich`, `exa`, `exa-agent`, `parallel-task-core`, `parallel-task-pro`, `predictleads`, `seltz`, `seltz-companies-base` and `zoominfo`. Lusha is configured but not scored, because its lookalike endpoint needs at least five seed companies per request.
 
-`companyenrich`, `cufinder`, `discolike`, `exa`, `exa-agent`, `extruct`, `firecrawl-mcp`, `lusha`, `ocean`, `parallel`, `parallel-task`, `parallel-task-core`, `parallel-task-pro`, `predictleads`, `seltz`, `seltz-agent`, `seltz-companies-base`, `seltz-web-pro`, `zoominfo`
+`companyenrich`, `cufinder`, `discolike`, `exa`, `exa-agent`, `extruct`, `firecrawl-mcp-scout`, `lusha`, `ocean`, `parallel`, `parallel-task`, `parallel-task-core`, `parallel-task-pro`, `predictleads`, `seltz`, `seltz-agent`, `seltz-companies-base`, `seltz-web-pro`, `zoominfo`
 
 Model-only baselines (a model answers from its own knowledge, with no web access): `model-only-gpt-6.3-astra` and `model-only-claude-opus-5-5`, shown beside the version 2 board, and `model-only-gpt-5.6-sol` and `model-only-kimi-k3`
 

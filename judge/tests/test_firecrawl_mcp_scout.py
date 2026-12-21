@@ -1,12 +1,14 @@
-"""Offline tests for the Firecrawl MCP (Scout + Alexandria) lookalike adapter."""
+"""Offline tests for the Firecrawl MCP Scout (`firecrawl-mcp-scout`) lookalike adapter."""
 from __future__ import annotations
 
+import io
 import json
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
-from harness.adapters import REGISTRY, firecrawl_mcp
-from harness.firecrawl_mcp import McpCall
+from harness.adapters import REGISTRY, firecrawl_mcp_scout
+from harness.firecrawl_mcp import FirecrawlMcp, McpCall
 from harness.http_client import capture_http_calls
 from harness.models import Seed
 
@@ -15,6 +17,7 @@ TOOL_NAMES = (
     "firecrawl_scrape",
     "alexandria_library_search",
     "alexandria_library_read",
+    "people_company_enrich",
 )
 
 SEED = Seed(
@@ -136,14 +139,25 @@ class FakeOpenAI:
         return self.turns.pop(0)
 
 
+class FakeAnthropic:
+    def __init__(self, turns: list[SimpleNamespace]) -> None:
+        self.turns = list(turns)
+        self.requests: list[dict[str, Any]] = []
+        self.messages = SimpleNamespace(create=self.create)
+
+    def create(self, **kwargs: Any) -> SimpleNamespace:
+        self.requests.append(kwargs)
+        return self.turns.pop(0)
+
+
 def test_tool_registered_and_config_loads() -> None:
-    assert "firecrawl-mcp" in REGISTRY
-    assert REGISTRY["firecrawl-mcp"] is firecrawl_mcp
-    assert firecrawl_mcp.VENDOR_SLUG == "firecrawl-mcp"
-    assert len(firecrawl_mcp.CONFIGS) == 1
-    cfg = firecrawl_mcp.CONFIGS[0]
+    assert "firecrawl-mcp-scout" in REGISTRY
+    assert REGISTRY["firecrawl-mcp-scout"] is firecrawl_mcp_scout
+    assert firecrawl_mcp_scout.VENDOR_SLUG == "firecrawl-mcp-scout"
+    assert len(firecrawl_mcp_scout.CONFIGS) == 1
+    cfg = firecrawl_mcp_scout.CONFIGS[0]
     assert cfg["name"] == "scout"
-    assert cfg["model"] == "gpt-6.3-astra"
+    assert cfg["model"] == "gpt-6.1-sol"
     assert set(cfg["tools"]) == set(TOOL_NAMES)
 
 
@@ -174,9 +188,9 @@ def test_alexandria_plus_search_loop_dedupes_prices_and_records_audit() -> None:
         model_turn([SimpleNamespace(type="message")], json.dumps(SAMPLE_ANSWER)),
     ])
 
-    cfg = dict(firecrawl_mcp.CONFIGS[0])
+    cfg = dict(firecrawl_mcp_scout.CONFIGS[0])
     with capture_http_calls() as captured:
-        res = firecrawl_mcp.run_with_clients(SEED, k=2, config=cfg, mcp=mcp, openai_client=openai)
+        res = firecrawl_mcp_scout.run_with_clients(SEED, k=2, config=cfg, mcp=mcp, openai_client=openai)
 
     assert res.error is None
     assert res.sent_count == 5
@@ -194,10 +208,9 @@ def test_alexandria_plus_search_loop_dedupes_prices_and_records_audit() -> None:
     assert res.config["tool_calls_used"] == {"paid": 2, "fetch": 0, "free": 1}
     assert res.config["firecrawl_credits"] == 12.0
     assert res.config["firecrawl_cost_usd"] == round(12.0 * 0.00083, 6)
-    # 3 turns * (800 uncached @ $8/M + 200 cached @ $0.40/M + 500 output @ $40/M) = 3 * 0.02648 = 0.07944
-    assert res.config["model_cost_usd"] == 0.07944
+    # 3 turns * (800 uncached @ $2/M + 200 cached @ $0.10/M + 500 output @ $10/M) = 3 * 0.00662 = 0.01986
+    assert res.config["model_cost_usd"] == 0.01986
     assert res.cost_usd == round(res.config["firecrawl_cost_usd"] + res.config["model_cost_usd"], 6)
-    # Verify MCP server instructions were included in the conversation.
     first_input = openai.requests[0]["input"]
     assert first_input[1]["content"] == "Check Alexandria structured providers before scraping."
     assert first_input[2]["content"].startswith("Return 2 companies similar to HubSpot")
@@ -213,8 +226,8 @@ def test_budget_exhaustion_drops_tools_and_forces_final_answer() -> None:
         ]),
         model_turn([], json.dumps(SAMPLE_ANSWER)),
     ])
-    cfg = {**firecrawl_mcp.CONFIGS[0], "max_tool_calls": 1, "max_fetches": 0}
-    res = firecrawl_mcp.run_with_clients(SEED, k=3, config=cfg, mcp=mcp, openai_client=openai)
+    cfg = {**firecrawl_mcp_scout.CONFIGS[0], "max_tool_calls": 1, "max_fetches": 0}
+    res = firecrawl_mcp_scout.run_with_clients(SEED, k=3, config=cfg, mcp=mcp, openai_client=openai)
 
     assert res.error is None
     assert len(mcp.calls) == 2
@@ -225,43 +238,35 @@ def test_budget_exhaustion_drops_tools_and_forces_final_answer() -> None:
 
 
 def test_tool_error_not_charged_and_account_error_fails_cell() -> None:
-    # Transient tool error: shown to model, not charged, loop recovers.
     mcp_transient = FakeMcp(responses={"firecrawl_search": ("", 500, "temporary upstream timeout")})
     openai_ok = FakeOpenAI([
         model_turn([fn_call("c1", "firecrawl_search", {"query": "HubSpot"})]),
         model_turn([], json.dumps(SAMPLE_ANSWER)),
     ])
-    res_ok = firecrawl_mcp.run_with_clients(SEED, k=2, config=dict(firecrawl_mcp.CONFIGS[0]), mcp=mcp_transient, openai_client=openai_ok)
+    res_ok = firecrawl_mcp_scout.run_with_clients(
+        SEED, k=2, config=dict(firecrawl_mcp_scout.CONFIGS[0]), mcp=mcp_transient, openai_client=openai_ok
+    )
     assert res_ok.error is None
     assert res_ok.config["tool_calls_used"] == {"paid": 0, "fetch": 0, "free": 0}
     assert res_ok.config["firecrawl_credits"] == 0.0
 
-    # Account auth error (401/402/403): stops immediately as a failed cell.
     mcp_auth = FakeMcp(responses={"firecrawl_search": ("", 401, "invalid api key")})
     openai_fail = FakeOpenAI([model_turn([fn_call("c1", "firecrawl_search", {"query": "HubSpot"})])])
-    res_fail = firecrawl_mcp.run_with_clients(SEED, k=2, config=dict(firecrawl_mcp.CONFIGS[0]), mcp=mcp_auth, openai_client=openai_fail)
+    res_fail = firecrawl_mcp_scout.run_with_clients(
+        SEED, k=2, config=dict(firecrawl_mcp_scout.CONFIGS[0]), mcp=mcp_auth, openai_client=openai_fail
+    )
     assert res_fail.error is not None
     assert "HTTP 401" in res_fail.error
     assert res_fail.candidates == []
 
-    # HTTP 200 MCP error reporting a revoked API key also fails the cell loudly.
     mcp_revoked = FakeMcp(responses={"firecrawl_search": ("", 200, "The Firecrawl API key is invalid or revoked.")})
     openai_revoked = FakeOpenAI([model_turn([fn_call("c1", "firecrawl_search", {"query": "HubSpot"})])])
-    res_revoked = firecrawl_mcp.run_with_clients(SEED, k=2, config=dict(firecrawl_mcp.CONFIGS[0]), mcp=mcp_revoked, openai_client=openai_revoked)
+    res_revoked = firecrawl_mcp_scout.run_with_clients(
+        SEED, k=2, config=dict(firecrawl_mcp_scout.CONFIGS[0]), mcp=mcp_revoked, openai_client=openai_revoked
+    )
     assert res_revoked.error is not None
     assert "revoked" in res_revoked.error.lower()
     assert res_revoked.candidates == []
-
-
-class FakeAnthropic:
-    def __init__(self, turns: list[SimpleNamespace]) -> None:
-        self.turns = list(turns)
-        self.requests: list[dict[str, Any]] = []
-        self.messages = SimpleNamespace(create=self.create)
-
-    def create(self, **kwargs: Any) -> SimpleNamespace:
-        self.requests.append(kwargs)
-        return self.turns.pop(0)
 
 
 def test_anthropic_transport_runs_tools_then_structured_output() -> None:
@@ -297,8 +302,8 @@ def test_anthropic_transport_runs_tools_then_structured_output() -> None:
             content=[SimpleNamespace(type="text", text=json.dumps(SAMPLE_ANSWER))],
         ),
     ])
-    cfg = {**firecrawl_mcp.CONFIGS[0], "model": "claude-sonnet-5-5", "reasoning_effort": "medium"}
-    res = firecrawl_mcp.run_with_clients(SEED, k=2, config=cfg, mcp=mcp, model_client=anthropic_client)
+    cfg = {**firecrawl_mcp_scout.CONFIGS[0], "model": "claude-sonnet-5-5", "reasoning_effort": "medium"}
+    res = firecrawl_mcp_scout.run_with_clients(SEED, k=2, config=cfg, mcp=mcp, model_client=anthropic_client)
     assert res.error is None
     assert [(c.name, c.domain) for c in res.candidates] == [("Salesforce", "salesforce.com"), ("Pipedrive", "pipedrive.com")]
     assert "tools" in anthropic_client.requests[0]
@@ -306,3 +311,26 @@ def test_anthropic_transport_runs_tools_then_structured_output() -> None:
     assert "tools" not in anthropic_client.requests[2]
     assert anthropic_client.requests[2]["output_config"]["format"]["type"] == "json_schema"
     assert res.config["model_cost_usd"] is not None and res.config["model_cost_usd"] > 0
+
+
+def test_mcp_sse_parser_handles_unicode_line_separators() -> None:
+    sse_body = ('event: message\ndata: {"jsonrpc":"2.0","id":1,"result":{"text":"hello\u2028world\u2029ok"}}\n\n').encode("utf-8")
+
+    class FakeResp:
+        status = 200
+        headers: dict[str, str] = {}
+
+        def read(self) -> bytes:
+            return sse_body
+
+        def __enter__(self) -> "FakeResp":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+    client = FirecrawlMcp(api_key="test-key")
+    with patch("urllib.request.urlopen", return_value=FakeResp()):
+        status, messages = client._post({"jsonrpc": "2.0", "id": 1, "method": "ping"})
+    assert status == 200
+    assert messages == [{"jsonrpc": "2.0", "id": 1, "result": {"text": "hello\u2028world\u2029ok"}}]

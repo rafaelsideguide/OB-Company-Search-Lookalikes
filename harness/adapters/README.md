@@ -9,7 +9,7 @@ One file per tool. Each sends the tool's request for one seed and turns the repl
 - `exa.py` — Exa company search with a seed-first sentence; one result per domain.
 - `exa_agent.py` — Exa Agent API: one agent run per seed at medium effort, returning up to K companies; polled every 5 seconds.
 - `extruct.py` — Extruct similar companies for the seed's domain.
-- `firecrawl_mcp.py` — Firecrawl MCP (Scout + Alexandria): thin open agent loop over Firecrawl's hosted MCP tools (`firecrawl_search`, `firecrawl_scrape`, `alexandria_library_search`, `alexandria_library_read`).
+- `firecrawl_mcp_scout.py` — Firecrawl MCP Scout (`firecrawl-mcp-scout`): thin open agent loop over Firecrawl's hosted MCP tools (`firecrawl_search`, `firecrawl_scrape`, `alexandria_library_search`, `alexandria_library_read`, `people_company_enrich`).
 - `model_only.py` — Model-only baselines (GPT-5.6 Sol, Claude Opus 5.5, Kimi K3): the model lists companies from its own knowledge, then describes each from its fetched homepage without seeing the seed.
 - `lusha.py` — Lusha lookalikes. Not on the board: it needs 5 or more seeds per request.
 - `ocean.py` — Ocean.io company search seeded with the seed's domain, with optional filters.

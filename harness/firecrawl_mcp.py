@@ -82,7 +82,9 @@ class FirecrawlMcp:
             raw = exc.read().decode("utf-8", errors="replace")
             return exc.code, [{"error": {"message": raw[:800]}}]
         messages: list[dict[str, Any]] = []
-        for line in raw.splitlines():
+        # Split strictly on ASCII newlines (not str.splitlines(), which splits on Unicode
+        # U+2028/U+2029 inside JSON string payloads and breaks SSE `data:` frames).
+        for line in raw.replace("\r\n", "\n").split("\n"):
             if line.startswith("data:"):
                 payload = line[5:].strip()
                 if payload:

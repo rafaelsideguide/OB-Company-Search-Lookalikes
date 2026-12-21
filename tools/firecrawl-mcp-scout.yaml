@@ -1,15 +1,15 @@
-tool: firecrawl-mcp
-name: Firecrawl MCP (Scout + Alexandria)
+tool: firecrawl-mcp-scout
+name: Firecrawl MCP Scout
 # Cost is computed per run from exact Firecrawl credits used ($0.00083/credit on the
-# Standard plan: $83/month for 100,000 credits) plus the OpenAI scout model's token cost
-# at OpenAI list prices (input, cached input, output). Both components are stored on each
-# cell's config audit alongside `cost_usd`.
+# Standard plan: $83/month for 100,000 credits) plus the scout model's token cost at
+# list prices (input, cached input, output). Both components are stored on each cell's
+# config audit alongside `cost_usd`.
 pricing:
   mode: none
   source: "https://www.firecrawl.dev/pricing ($0.00083/credit, Standard: $83/mo for 100,000 credits) + https://developers.openai.com/api/docs/pricing"
 setups:
   scout:
-    model: gpt-6.3-astra
+    model: gpt-6.1-sol
     reasoning_effort: medium
     max_tool_calls: 12
     max_fetches: 4
@@ -19,3 +19,4 @@ setups:
       - firecrawl_scrape
       - alexandria_library_search
       - alexandria_library_read
+      - people_company_enrich
